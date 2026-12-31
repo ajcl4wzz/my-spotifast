@@ -1,5 +1,3 @@
-<img width="1919" height="1029" alt="image" src="https://github.com/user-attachments/assets/ab4c42b9-7199-494e-9ca2-4a99af339894" /># Spotifast Visualizer
-
 An unofficial mod of [Spotifast](https://github.com/crmne/spotifast) that swaps the MilkDrop window for a music-video style visualizer.
 
 ## [Download for Windows](https://github.com/ajcl4wzz/my-spotifast/releases/latest)
