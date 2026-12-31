@@ -1,0 +1,659 @@
+diff --git a/src/app.rs b/src/app.rs
+index 93dc0cd..6b3a449 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -5910,6 +5910,12 @@ impl App {
+         }
+     }
+ 
++    /// Whether the Showtime visualizer has the main window. It takes the
++    /// place of the MilkDrop window; skins keep real MilkDrop.
++    pub fn showtime_open(&self) -> bool {
++        self.settings.milkdrop_open && !self.settings.winamp_window
++    }
++
+     /// Whether MilkDrop is showing in the Winamp frame: open, beside a
+     /// classic skin's mini player.
+     pub fn milkdrop_framed(&self) -> bool {
+@@ -5975,6 +5981,7 @@ impl App {
+     /// child draws at a time, and the window comes back when that ends.
+     fn plain_milkdrop_wanted(&self) -> bool {
+         self.settings.milkdrop_open
++            && !self.showtime_open()
+             && !self.milkdrop_framed()
+             && !self.skin_return
+             && !self.milkdrop_behind_lyrics()
+@@ -17449,8 +17456,11 @@ impl App {
+             Action::ToggleWinampMilkdrop => {
+                 self.settings.milkdrop_open = !self.settings.milkdrop_open;
+                 self.settings_dirty = true;
++                if !self.settings.milkdrop_open {
++                    crate::ui::showtime::leave_full_screen(ctx);
++                }
+                 #[cfg(feature = "milkdrop")]
+-                if self.settings.milkdrop_open {
++                if self.settings.milkdrop_open && !self.showtime_open() {
+                     self.fetch_presets_if_none(ctx);
+                 }
+             }
+@@ -36229,24 +36239,20 @@ mod tests {
+         assert!(!app.settings.milkdrop_open, "and no window of its own");
+     }
+ 
+-    /// One child at a time: the plain window waits out the backdrop, and its
+-    /// being open is not forgotten.
+-    #[cfg(feature = "milkdrop")]
++    /// The MilkDrop button opens the Showtime visualizer in the main window,
++    /// so no MilkDrop window is wanted there.
+     #[test]
+-    fn the_plain_milkdrop_window_steps_aside_for_the_backdrop() {
++    fn the_milkdrop_button_opens_showtime_in_the_main_window() {
+         let ctx = egui::Context::default();
+-        let mut app = test_app("milkdrop-one-child");
+-        app.settings.milkdrop_open = true;
+-        assert!(app.plain_milkdrop_wanted());
+-        app.lyrics_fullscreen = Some(false);
+-        assert!(app.plain_milkdrop_wanted(), "art behind the lyrics");
+-        app.actions.push(Action::ToggleLyricsMilkdrop);
++        let mut app = test_app("milkdrop-showtime");
++        assert!(!app.showtime_open());
++        app.actions.push(Action::ToggleWinampMilkdrop);
+         app.apply_actions(&ctx);
+-        assert!(!app.plain_milkdrop_wanted());
+-        assert!(app.settings.milkdrop_open);
+-        app.actions.push(Action::SetLyricsFullscreen(false));
++        assert!(app.showtime_open());
++        assert!(!app.plain_milkdrop_wanted(), "no MilkDrop window");
++        app.actions.push(Action::ToggleWinampMilkdrop);
+         app.apply_actions(&ctx);
+-        assert!(app.plain_milkdrop_wanted(), "back with the backdrop gone");
++        assert!(!app.showtime_open(), "the same button closes it");
+     }
+ 
+     /// In the main window the key flips the backdrop and it is remembered; a
+diff --git a/src/ui/keys.rs b/src/ui/keys.rs
+index 006aa5d..30d5d72 100644
+--- a/src/ui/keys.rs
++++ b/src/ui/keys.rs
+@@ -235,6 +235,8 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
+             app.actions.push(Action::CloseDialog);
+         } else if app.show_devices {
+             app.show_devices = false;
++        } else if app.showtime_open() {
++            app.actions.push(Action::ToggleWinampMilkdrop);
+         } else if app.lyrics_fullscreen.is_some() {
+             app.actions.push(Action::SetLyricsFullscreen(false));
+         }
+diff --git a/src/ui/mod.rs b/src/ui/mod.rs
+index 7f32d93..a6cc8e6 100644
+--- a/src/ui/mod.rs
++++ b/src/ui/mod.rs
+@@ -24,6 +24,7 @@ pub mod settings;
+ pub mod show;
+ pub mod sidebar;
+ pub mod skin_cards;
++pub(crate) mod showtime;
+ mod soloist;
+ pub mod topbar;
+ mod update;
+@@ -72,6 +73,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
+         fastframe_titlebar::resize(ui);
+         return;
+     }
++    // The MilkDrop button opens the Showtime visualizer in this window.
++    if app.showtime_open() {
++        showtime::show(app, ui);
++        modals(app, ctx);
++        toasts(app, ctx, 20.0);
++        caption_buttons(ui, &app.palette, app.locale);
++        fastframe_titlebar::resize(ui);
++        return;
++    }
+     #[cfg(feature = "milkdrop")]
+     if app.immersive() {
+         if lyrics::immersive(app, ui) {
+diff --git a/src/ui/showtime.rs b/src/ui/showtime.rs
+new file mode 100644
+index 0000000..d5aa66e
+--- /dev/null
++++ b/src/ui/showtime.rs
+@@ -0,0 +1,539 @@
++//! A music-channel style visualizer that takes the MilkDrop button's place:
++//! the cover in a spectrum ring, the song and its credits, and its progress.
++//! Drawn on a 1920x1080 stage that is fitted into the window.
++
++use std::collections::VecDeque;
++use std::f32::consts::TAU;
++
++use egui::epaint::Mesh;
++use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2, pos2, vec2};
++
++use crate::app::App;
++use crate::model::Action;
++use crate::theme;
++
++const BARS: usize = 64;
++const FFT: usize = 2048;
++const PINK: Color32 = Color32::from_rgb(255, 45, 140);
++const CYAN: Color32 = Color32::from_rgb(30, 215, 255);
++const YELLOW: Color32 = Color32::from_rgb(255, 222, 40);
++
++/// Producers, by song title. Add your own in `producers.txt` in Spotifast's
++/// config folder, one `Song title = Producer` per line.
++const PRODUCERS: &str = "Feestje = Frnkie";
++
++#[derive(Clone, Default)]
++struct State {
++    uri: String,
++    changed: f64,
++    last: f64,
++    bars: Vec<f32>,
++    history: VecDeque<Vec<f32>>,
++    loudest: f32,
++    bass: f32,
++    average: f32,
++    travel: f32,
++    waves: Vec<f64>,
++    producers: String,
++}
++
++/// In-place radix-2 FFT.
++fn fft(re: &mut [f32], im: &mut [f32]) {
++    let n = re.len();
++    let mut j = 0;
++    for i in 1..n {
++        let mut bit = n >> 1;
++        while j & bit != 0 {
++            j ^= bit;
++            bit >>= 1;
++        }
++        j |= bit;
++        if i < j {
++            re.swap(i, j);
++            im.swap(i, j);
++        }
++    }
++    let mut len = 2;
++    while len <= n {
++        let (sin, cos) = (-TAU / len as f32).sin_cos();
++        for start in (0..n).step_by(len) {
++            let (mut wr, mut wi) = (1.0f32, 0.0f32);
++            for k in start..start + len / 2 {
++                let h = k + len / 2;
++                let (tr, ti) = (re[h] * wr - im[h] * wi, re[h] * wi + im[h] * wr);
++                re[h] = re[k] - tr;
++                im[h] = im[k] - ti;
++                re[k] += tr;
++                im[k] += ti;
++                (wr, wi) = (wr * cos - wi * sin, wr * sin + wi * cos);
++            }
++        }
++        len <<= 1;
++    }
++}
++
++/// Bar heights from 0 to 1, bass first, on logarithmic bands.
++fn spectrum(samples: &[f32], loudest: &mut f32) -> Vec<f32> {
++    let mut re: Vec<f32> = samples
++        .iter()
++        .enumerate()
++        .map(|(i, s)| s * (0.5 - 0.5 * (TAU * i as f32 / FFT as f32).cos()))
++        .collect();
++    let mut im = vec![0.0; FFT];
++    fft(&mut re, &mut im);
++    let bin = |i: usize| {
++        (45.0 * (14_000.0f32 / 45.0).powf(i as f32 / BARS as f32)) * FFT as f32 / 44_100.0
++    };
++    let raw: Vec<f32> = (0..BARS)
++        .map(|b| {
++            let lo = bin(b) as usize;
++            let hi = (bin(b + 1) as usize).max(lo + 1);
++            let peak = (lo..hi).map(|k| re[k].hypot(im[k])).fold(0.0, f32::max);
++            // Treble carries less energy than bass; lift it to match.
++            peak * (1.0 + b as f32 * 0.09)
++        })
++        .collect();
++    let top = raw.iter().copied().fold(0.0, f32::max);
++    // Follow the song's own level, so quiet masters move as much as loud ones.
++    *loudest = top.max(*loudest * 0.995).max(8.0);
++    raw.iter()
++        .map(|v| (v / *loudest).clamp(0.0, 1.0).powf(0.7))
++        .collect()
++}
++
++fn producers_for(app: &App, title: &str) -> String {
++    let file = std::fs::read_to_string(app.dirs.config.join("producers.txt")).unwrap_or_default();
++    file.lines()
++        .chain(PRODUCERS.lines())
++        .filter_map(|line| line.split_once('='))
++        .find(|(song, _)| song.trim().eq_ignore_ascii_case(title.trim()))
++        .map(|(_, names)| format!("Prod. by {}", names.trim()))
++        .unwrap_or_default()
++}
++
++fn glow(painter: &egui::Painter, centre: Pos2, inner: f32, outer: f32, colour: Color32) {
++    const STEPS: u32 = 96;
++    let mut mesh = Mesh::default();
++    for i in 0..=STEPS {
++        let dir = Vec2::angled(i as f32 / STEPS as f32 * TAU);
++        mesh.colored_vertex(centre + dir * inner, colour);
++        mesh.colored_vertex(centre + dir * outer, Color32::TRANSPARENT);
++        if i < STEPS {
++            let a = i * 2;
++            mesh.add_triangle(a, a + 1, a + 2);
++            mesh.add_triangle(a + 1, a + 3, a + 2);
++        }
++    }
++    painter.add(Shape::mesh(mesh));
++}
++
++/// One smooth wavy layer of the ring, mirrored left and right.
++fn ring(
++    painter: &egui::Painter,
++    centre: Pos2,
++    radius: f32,
++    bars: &[f32],
++    gain: f32,
++    colour: Color32,
++) {
++    let around: Vec<f32> = bars.iter().chain(bars.iter().rev()).copied().collect();
++    let n = around.len();
++    let mut edge = Vec::with_capacity(n * 4);
++    for i in 0..n {
++        let p = [
++            around[(i + n - 1) % n],
++            around[i],
++            around[(i + 1) % n],
++            around[(i + 2) % n],
++        ];
++        for step in 0..4 {
++            let u = step as f32 / 4.0;
++            // Catmull-Rom, so the outline has no corners.
++            let v = 0.5
++                * (2.0 * p[1]
++                    + (p[2] - p[0]) * u
++                    + (2.0 * p[0] - 5.0 * p[1] + 4.0 * p[2] - p[3]) * u * u
++                    + (3.0 * p[1] - p[0] - 3.0 * p[2] + p[3]) * u * u * u);
++            let angle = (i as f32 + u) / n as f32 * TAU - TAU / 4.0;
++            edge.push(centre + Vec2::angled(angle) * (radius + v.max(0.0).powf(1.4) * gain));
++        }
++    }
++    let mut mesh = Mesh::default();
++    mesh.colored_vertex(centre, colour);
++    for point in &edge {
++        mesh.colored_vertex(*point, colour);
++    }
++    let count = edge.len() as u32;
++    for i in 0..count {
++        mesh.add_triangle(0, 1 + i, 1 + (i + 1) % count);
++    }
++    painter.add(Shape::mesh(mesh));
++    // An antialiased outline smooths the mesh's edge.
++    painter.add(Shape::closed_line(edge, Stroke::new(1.5, colour)));
++}
++
++/// A textured disc, for a round cover of any size.
++fn disc(painter: &egui::Painter, texture: egui::TextureId, centre: Pos2, radius: f32) {
++    const STEPS: u32 = 180;
++    let mut mesh = Mesh::with_texture(texture);
++    let mut push = |pos, uv| {
++        mesh.vertices.push(egui::epaint::Vertex {
++            pos,
++            uv,
++            color: Color32::WHITE,
++        });
++    };
++    push(centre, pos2(0.5, 0.5));
++    for i in 0..STEPS {
++        let dir = Vec2::angled(i as f32 / STEPS as f32 * TAU);
++        // A touch beyond the square, so lettering along an edge stays in.
++        push(centre + dir * radius, pos2(0.5, 0.5) + dir * 0.53);
++    }
++    for i in 0..STEPS {
++        mesh.add_triangle(0, 1 + i, 1 + (i + 1) % STEPS);
++    }
++    painter.add(Shape::mesh(mesh));
++    painter.circle_stroke(centre, radius, Stroke::new(2.0, Color32::WHITE));
++}
++
++/// Text that shrinks to fit `width`.
++fn fitted(
++    painter: &egui::Painter,
++    at: Pos2,
++    width: f32,
++    text: &str,
++    font: FontId,
++    colour: Color32,
++) {
++    let size = font.size;
++    let measured = painter
++        .layout_no_wrap(text.to_owned(), font.clone(), colour)
++        .size()
++        .x;
++    let font = if measured > width {
++        FontId::new(size * width / measured, font.family)
++    } else {
++        font
++    };
++    painter.text(at, Align2::LEFT_CENTER, text, font, colour);
++}
++
++fn clock(ms: u32) -> String {
++    format!("{}:{:02}", ms / 60_000, ms / 1000 % 60)
++}
++
++/// Leaves full screen on closing, if the visualizer was what entered it.
++pub fn leave_full_screen(ctx: &egui::Context) {
++    let id = egui::Id::unique("showtime").with("full");
++    if ctx.data_mut(|d| d.remove_temp::<bool>(id)) == Some(true) {
++        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
++    }
++}
++
++pub fn show(app: &mut App, ui: &mut egui::Ui) {
++    let ctx = ui.ctx().clone();
++    let screen = ctx.viewport_rect();
++    let now = app.now_playing();
++    let time = ctx.input(|i| i.time);
++    let id = egui::Id::unique("showtime");
++    let mut state: State = ctx.data_mut(|d| d.get_temp(id)).unwrap_or_default();
++    let dt = (time - state.last).clamp(0.0, 0.05) as f32;
++    state.last = time;
++
++    let playing = now.as_ref().is_some_and(|n| n.playing);
++    if let Some(n) = &now
++        && n.uri != state.uri
++    {
++        state.uri = n.uri.clone();
++        state.changed = time;
++        state.producers = producers_for(app, &n.title);
++    }
++
++    // The sound being heard. Silent when another device is playing.
++    let target = if playing {
++        let samples = app.winamp.tap.window(FFT, app.visualizer_lag());
++        spectrum(&samples, &mut state.loudest)
++    } else {
++        vec![0.0; BARS]
++    };
++    state.bars.resize(BARS, 0.0);
++    for (bar, goal) in state.bars.iter_mut().zip(&target) {
++        let speed = if *goal > *bar { 30.0 } else { 9.0 };
++        *bar += (goal - *bar) * (1.0 - (-speed * dt).exp());
++    }
++    state.history.push_front(state.bars.clone());
++    state.history.truncate(5);
++    let low = target[..10].iter().sum::<f32>() / 10.0;
++    if low > state.average * 1.3 && low > 0.45 && state.waves.last().is_none_or(|w| time - w > 0.35)
++    {
++        state.waves.push(time);
++    }
++    state.average += (low - state.average) * (dt * 4.0).min(1.0);
++    state.bass += (low - state.bass) * (dt * 18.0).min(1.0);
++    state.waves.retain(|w| time - w < 0.7);
++    let k = state.bass;
++    if playing {
++        state.travel += dt * (0.06 + k * 0.22);
++    }
++
++    let s = (screen.width() / 1920.0).min(screen.height() / 1080.0);
++    let origin = screen.center() - vec2(960.0, 540.0) * s;
++    let at = |x: f32, y: f32| origin + vec2(x, y) * s;
++    let painter = ui.painter().with_clip_rect(screen);
++
++    // Double-click for full screen. Registered first, so that the seek bar
++    // and close button, added later, stay on top of it.
++    let background = ui.interact(screen, id.with("background"), Sense::click());
++    if background.double_clicked() {
++        let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
++        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
++        ctx.data_mut(|d| d.insert_temp(id.with("full"), !full));
++    }
++
++    // Background: the blurred cover under drifting coloured lights.
++    painter.rect_filled(screen, 0.0, Color32::from_rgb(8, 6, 28));
++    let art_url = now.as_ref().and_then(|n| n.art_url.clone());
++    if let Some(texture) = app
++        .lyrics_backdrop
++        .texture(&ctx, app.backend.art(), art_url.as_deref())
++    {
++        let size = texture.resolution_vec2();
++        let ratio = screen.width() / screen.height() * size.y / size.x;
++        let uv = if ratio > 1.0 {
++            Rect::from_center_size(pos2(0.5, 0.5), vec2(1.0, 1.0 / ratio))
++        } else {
++            Rect::from_center_size(pos2(0.5, 0.5), vec2(ratio, 1.0))
++        };
++        painter.image(
++            texture.id(),
++            screen,
++            uv,
++            Color32::from_gray((90.0 + 50.0 * k) as u8),
++        );
++    }
++    let t = time as f32;
++    for (colour, x, y, speed) in [
++        (PINK, 1550.0, 900.0, 0.21),
++        (CYAN, 1650.0, 150.0, 0.16),
++        (Color32::from_rgb(130, 40, 220), 400.0, 500.0, 0.12),
++    ] {
++        let centre = at(
++            x + 180.0 * (t * speed).sin(),
++            y + 110.0 * (t * speed * 1.4).cos(),
++        );
++        glow(
++            &painter,
++            centre,
++            0.0,
++            700.0 * s,
++            colour.gamma_multiply(0.10 + 0.12 * k),
++        );
++    }
++
++    // Sparks flying out from the middle.
++    let colours = [Color32::WHITE, Color32::WHITE, YELLOW, CYAN, PINK];
++    for i in 0..130u32 {
++        let random = |salt: f32| ((i as f32 * 12.9898 + salt).sin() * 43_758.547).rem_euclid(1.0);
++        let q = (random(1.0) + state.travel * (0.5 + random(2.0))).fract();
++        let pos = at(960.0, 540.0) + Vec2::angled(random(3.0) * TAU) * (80.0 + q * q * 1300.0) * s;
++        let radius = (1.0 + q * 3.0 * random(4.0)) * s;
++        let colour = colours[i as usize % 5].gamma_multiply((q * 3.0).min(1.0));
++        painter.circle_filled(pos, radius * 3.0, colour.gamma_multiply(0.12));
++        painter.circle_filled(pos, radius, colour);
++    }
++
++    // Cover and ring.
++    let centre = at(500.0, 460.0);
++    let radius = 250.0 * (1.0 + 0.07 * k) * s;
++    for wave in &state.waves {
++        let age = ((time - wave) / 0.7) as f32;
++        painter.circle_stroke(
++            centre,
++            (270.0 + age * 520.0) * s,
++            Stroke::new(
++                7.0 * (1.0 - age) * s,
++                Color32::WHITE.gamma_multiply(0.5 * (1.0 - age)),
++            ),
++        );
++    }
++    glow(
++        &painter,
++        centre,
++        radius,
++        radius + (150.0 + 90.0 * k) * s,
++        PINK.gamma_multiply(0.45),
++    );
++    for (colour, lag, gain, extra) in [
++        (PINK, 4, 150.0, 11.0),
++        (CYAN, 2, 120.0, 9.0),
++        (YELLOW, 1, 90.0, 7.0),
++        (Color32::WHITE, 0, 60.0, 5.0),
++    ] {
++        if let Some(bars) = state
++            .history
++            .get(lag.min(state.history.len().saturating_sub(1)))
++        {
++            ring(&painter, centre, radius + extra * s, bars, gain * s, colour);
++        }
++    }
++    painter.circle_filled(centre, radius, Color32::from_rgb(20, 16, 90));
++    if let Some(url) = art_url.as_deref() {
++        app.backend.art().touch(url);
++        let uri = crate::images::scaled_uri(url, 640);
++        let image = egui::Image::new(uri.as_str())
++            .texture_options(crate::images::COVER_TEXTURE)
++            .show_loading_spinner(false);
++        if let Ok(egui::load::TexturePoll::Ready { texture }) =
++            image.load_for_size(&ctx, Vec2::splat(radius * 2.0))
++        {
++            disc(&painter, texture.id, centre, radius);
++        }
++    }
++
++    // Song and credits, sliding in on each new song.
++    let slide = |delay: f32| {
++        let e = (((time - state.changed) as f32 - delay) / 0.8).clamp(0.0, 1.0);
++        let e = 1.0 - (1.0 - e).powi(3);
++        ((1.0 - e) * 140.0, e)
++    };
++    let line = |y: f32, delay: f32, text: &str, font: FontId, colour: Color32| {
++        let (dx, alpha) = slide(delay);
++        let pos = at(950.0 + dx, y);
++        let width = 880.0 * s;
++        fitted(
++            &painter,
++            pos + vec2(0.0, 4.0 * s),
++            width,
++            text,
++            font.clone(),
++            Color32::BLACK.gamma_multiply(0.5 * alpha),
++        );
++        fitted(
++            &painter,
++            pos,
++            width,
++            text,
++            font,
++            colour.gamma_multiply(alpha),
++        );
++    };
++    let pill = Rect::from_min_max(at(950.0, 268.0), at(1200.0, 314.0));
++    painter.rect_filled(pill, 23.0 * s, PINK);
++    painter.text(
++        pill.center(),
++        Align2::CENTER_CENTER,
++        "NOW PLAYING",
++        theme::bold(24.0 * s),
++        Color32::WHITE,
++    );
++    match &now {
++        Some(n) => {
++            line(420.0, 0.2, &n.title, theme::bold(160.0 * s), Color32::WHITE);
++            let names: Vec<&str> = n.artists.iter().map(|a| a.name.as_str()).collect();
++            let artists = match names.split_first() {
++                Some((first, rest)) if !rest.is_empty() => {
++                    format!("{first}  ft. {}", rest.join(", "))
++                }
++                _ => n.subtitle.clone(),
++            };
++            line(560.0, 0.38, &artists, theme::bold(58.0 * s), Color32::WHITE);
++            line(
++                638.0,
++                0.56,
++                &state.producers,
++                theme::medium(40.0 * s),
++                Color32::from_rgb(205, 210, 250),
++            );
++        }
++        None => line(
++            420.0,
++            0.0,
++            "Play a song",
++            theme::bold(120.0 * s),
++            Color32::WHITE,
++        ),
++    }
++    for (i, v) in state.bars.iter().take(56).enumerate() {
++        let x = 950.0 + i as f32 * 13.6;
++        let mix = i as f32 / 55.0;
++        let colour = PINK.lerp_to_gamma(CYAN, mix);
++        let bar = Rect::from_min_max(at(x, 751.0 - v * 70.0), at(x + 8.0, 755.0));
++        painter.rect_filled(bar, 4.0 * s, colour);
++    }
++
++    // Progress; click or drag along it to seek.
++    if let Some(n) = &now {
++        let track = Rect::from_min_max(at(150.0, 928.0), at(1770.0, 942.0));
++        let hit = track.expand2(vec2(0.0, 24.0 * s));
++        let response = ui.interact(hit, id.with("seek"), Sense::click_and_drag());
++        let duration = n.duration_ms.max(1);
++        let mut position = n.position_ms.min(duration);
++        if n.can_control
++            && let Some(pointer) = response.interact_pointer_pos()
++        {
++            let part = ((pointer.x - track.left()) / track.width()).clamp(0.0, 1.0);
++            position = (part * duration as f32) as u32;
++            if response.clicked() || response.drag_stopped() {
++                app.actions.push(Action::Seek(position));
++            }
++        }
++        let head = track.left() + track.width() * position as f32 / duration as f32;
++        painter.rect_filled(track, 7.0 * s, Color32::WHITE.gamma_multiply(0.22));
++        let played = Rect::from_min_max(track.min, pos2(head, track.bottom()));
++        painter.rect_filled(
++            played,
++            7.0 * s,
++            PINK.lerp_to_gamma(YELLOW, position as f32 / duration as f32),
++        );
++        let knob = pos2(head, track.center().y);
++        painter.circle_filled(
++            knob,
++            (24.0 + 8.0 * k) * s,
++            Color32::WHITE.gamma_multiply(0.2),
++        );
++        painter.circle_filled(knob, 15.0 * s, Color32::WHITE);
++        painter.text(
++            at(150.0, 990.0),
++            Align2::LEFT_CENTER,
++            clock(position),
++            theme::semibold(30.0 * s),
++            Color32::WHITE,
++        );
++        painter.text(
++            at(1770.0, 990.0),
++            Align2::RIGHT_CENTER,
++            clock(duration),
++            theme::semibold(30.0 * s),
++            Color32::WHITE,
++        );
++    }
++
++    // Close button.
++    let close = Rect::from_center_size(
++        pos2(screen.right() - 40.0, screen.top() + 56.0),
++        Vec2::splat(36.0),
++    );
++    let response = ui.interact(close, id.with("close"), Sense::click());
++    painter.circle_filled(
++        close.center(),
++        18.0,
++        Color32::from_black_alpha(if response.hovered() { 200 } else { 110 }),
++    );
++    for flip in [1.0, -1.0] {
++        let d = vec2(6.0, 6.0 * flip);
++        painter.line_segment(
++            [close.center() - d, close.center() + d],
++            Stroke::new(2.0, Color32::WHITE),
++        );
++    }
++    if response.clicked() {
++        app.actions.push(Action::ToggleWinampMilkdrop);
++    }
++
++    ctx.data_mut(|d| d.insert_temp(id, state));
++    if playing {
++        theme::visualiser_frame(&ctx, Some(60));
++    } else {
++        ctx.request_repaint_after(std::time::Duration::from_millis(50));
++    }
++}
