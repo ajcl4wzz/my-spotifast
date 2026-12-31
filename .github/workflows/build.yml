@@ -33,7 +33,7 @@ jobs:
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
       - name: Build
-        shell: bash
+        shell: pwsh
         working-directory: app
         run: cargo build --release --locked
       - name: Package
