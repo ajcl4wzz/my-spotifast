@@ -1,0 +1,55 @@
+# Builds Spotifast with the Showtime visualizer for Windows, macOS and Linux.
+name: Build my Spotifast
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      CMAKE_GENERATOR: Ninja
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get Spotifast and add the visualizer
+        shell: bash
+        run: |
+          git clone https://github.com/crmne/spotifast.git app
+          git -C app checkout 2463f0208de7d80ff35203d95e1f795bebedb42a
+          git -C app apply --ignore-whitespace ../showtime.patch
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libpipewire-0.3-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev cmake ninja-build libclang-dev
+      - name: Windows libraries
+        if: runner.os == 'Windows'
+        run: vcpkg install glew:x64-windows-static
+      - name: Windows compiler
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Build
+        shell: bash
+        working-directory: app
+        run: cargo build --release --locked
+      - name: Package
+        shell: bash
+        working-directory: app
+        run: |
+          mkdir ../out
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp target/release/spotifast.exe ../out/
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            bash packaging/macos/bundle.sh target/release/spotifast ../out/Spotifast.app 0.0.0
+            cd ../out && zip -qry Spotifast-mac.zip Spotifast.app && rm -rf Spotifast.app
+          else
+            tar -czf ../out/spotifast-linux.tar.gz -C target/release spotifast
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spotifast-${{ runner.os }}
+          path: out/
